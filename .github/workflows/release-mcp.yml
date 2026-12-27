@@ -1,0 +1,111 @@
+name: Release MCP server
+
+# Keeps the MCP server in the Releases section, version-matched with the APK:
+# - when an APK release is published (by hand, or called from an upload-<version>
+#   branch's publish workflow), the MCP zip is attached to that same release
+#   (same tag) and the tutorial link is appended to its notes once
+# - when mcp-server/ changes on main (or on manual dispatch), the release tagged
+#   with the mcp-server package version gets the new zip; if that release does
+#   not exist yet, a pre-release is created for it
+#
+# It never changes an existing release's title, latest or pre-release flags,
+# so the APK release stays at /releases/latest.
+on:
+  release:
+    types: [published]
+  push:
+    branches: [main]
+    paths:
+      - "mcp-server/**"
+      - ".github/workflows/release-mcp.yml"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (empty = v<version from mcp-server/package.json>)"
+        required: false
+        type: string
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag to attach the MCP server to"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-mcp
+  cancel-in-progress: false
+
+jobs:
+  release-mcp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [ -n "$RELEASE_TAG" ]; then
+            TAG="$RELEASE_TAG"
+          else
+            TAG="v$(node -p "require('./mcp-server/package.json').version")"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "zip=projeban-mcp-server-$TAG.zip" >> "$GITHUB_OUTPUT"
+
+      - name: Package MCP server
+        env:
+          # Not called ZIP: Info-ZIP reads $ZIP as extra command-line options.
+          ARCHIVE: ${{ steps.ver.outputs.zip }}
+        run: |
+          cd mcp-server
+          zip -r "../$ARCHIVE" . -x "node_modules/*" ".wrangler/*" ".dev.vars" "*.log" "wrangler.deploy.jsonc"
+          cd ..
+          ls -lh "$ARCHIVE"
+
+      - name: Prepare notes
+        env:
+          ARCHIVE: ${{ steps.ver.outputs.zip }}
+        run: |
+          cat > mcp-notes.md <<NOTES
+          <div dir="rtl">
+
+          ## سرور MCP پروژه‌بان
+
+          فایل \`$ARCHIVE\` سرور MCP و همگام‌سازی پروژه‌بان است؛ شمارهٔ نسخه‌اش با نسخهٔ APK یکی است تا معلوم باشد با هم هماهنگ‌اند.
+
+          [![آموزش نصب سرور MCP](https://img.shields.io/badge/آموزش_نصب_سرور_MCP-Cloudflare-F38020?style=for-the-badge&logo=cloudflare&logoColor=white)](https://github.com/ersan0874/projeban-releases/tree/main/mcp-server)
+
+          ساختهٔ تورج محسنی — [torajmohseni.ir](https://torajmohseni.ir)
+
+          </div>
+          NOTES
+          sed -i 's/^          //' mcp-notes.md
+
+      - name: Attach MCP server to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          ARCHIVE: ${{ steps.ver.outputs.zip }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ARCHIVE" --clobber
+            gh release view "$TAG" --json body --jq .body > old-notes.md
+            if ! grep -q "آموزش نصب سرور MCP" old-notes.md; then
+              { cat old-notes.md; printf '\n\n'; cat mcp-notes.md; } > new-notes.md
+              gh release edit "$TAG" --notes-file new-notes.md
+            fi
+          else
+            gh release create "$TAG" "$ARCHIVE" \
+              --target "$GITHUB_SHA" \
+              --title "پروژه‌بان $TAG (سرور MCP)" \
+              --notes-file mcp-notes.md \
+              --prerelease --latest=false
+          fi
