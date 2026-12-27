@@ -62,23 +62,24 @@ jobs:
 
       - name: Package MCP server
         env:
-          ZIP: ${{ steps.ver.outputs.zip }}
+          # Not called ZIP: Info-ZIP reads $ZIP as extra command-line options.
+          ARCHIVE: ${{ steps.ver.outputs.zip }}
         run: |
           cd mcp-server
-          zip -r "../$ZIP" . -x "node_modules/*" ".wrangler/*" ".dev.vars" "*.log" "wrangler.deploy.jsonc"
+          zip -r "../$ARCHIVE" . -x "node_modules/*" ".wrangler/*" ".dev.vars" "*.log" "wrangler.deploy.jsonc"
           cd ..
-          ls -lh "$ZIP"
+          ls -lh "$ARCHIVE"
 
       - name: Prepare notes
         env:
-          ZIP: ${{ steps.ver.outputs.zip }}
+          ARCHIVE: ${{ steps.ver.outputs.zip }}
         run: |
           cat > mcp-notes.md <<NOTES
           <div dir="rtl">
 
           ## سرور MCP پروژه‌بان
 
-          فایل \`$ZIP\` سرور MCP و همگام‌سازی پروژه‌بان است؛ شمارهٔ نسخه‌اش با نسخهٔ APK یکی است تا معلوم باشد با هم هماهنگ‌اند.
+          فایل \`$ARCHIVE\` سرور MCP و همگام‌سازی پروژه‌بان است؛ شمارهٔ نسخه‌اش با نسخهٔ APK یکی است تا معلوم باشد با هم هماهنگ‌اند.
 
           [![آموزش نصب سرور MCP](https://img.shields.io/badge/آموزش_نصب_سرور_MCP-Cloudflare-F38020?style=for-the-badge&logo=cloudflare&logoColor=white)](https://github.com/ersan0874/projeban-releases/tree/main/mcp-server)
 
@@ -92,17 +93,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.ver.outputs.tag }}
-          ZIP: ${{ steps.ver.outputs.zip }}
+          ARCHIVE: ${{ steps.ver.outputs.zip }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$ZIP" --clobber
+            gh release upload "$TAG" "$ARCHIVE" --clobber
             gh release view "$TAG" --json body --jq .body > old-notes.md
             if ! grep -q "آموزش نصب سرور MCP" old-notes.md; then
               { cat old-notes.md; printf '\n\n'; cat mcp-notes.md; } > new-notes.md
               gh release edit "$TAG" --notes-file new-notes.md
             fi
           else
-            gh release create "$TAG" "$ZIP" \
+            gh release create "$TAG" "$ARCHIVE" \
               --target "$GITHUB_SHA" \
               --title "پروژه‌بان $TAG (سرور MCP)" \
               --notes-file mcp-notes.md \
