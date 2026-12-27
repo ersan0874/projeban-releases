@@ -1,0 +1,27 @@
+name: Publish release
+on:
+  push:
+    branches: [upload-v1.10.0]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.10.0-beta.1
+          target_commitish: main
+          name: پروژه‌بان v1.10.0-beta.1
+          prerelease: false
+          make_latest: true
+          files: projeban-v1.10.0-beta.1.apk
+          body_path: release-body.md
+  # A release made with the workflow token does not start other workflows,
+  # so the MCP server is attached here by calling release-mcp.yml directly.
+  mcp-server:
+    needs: publish
+    uses: ./.github/workflows/release-mcp.yml
+    with:
+      tag: v1.10.0-beta.1
