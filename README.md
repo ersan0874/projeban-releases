@@ -463,6 +463,16 @@ claude mcp add --transport http projeban http://<آدرس-گوشی>:35777/mcp \
 
 ---
 
+## سرور MCP پروژه‌بان
+
+سرور ابری پروژه‌بان (Cloudflare Worker + D1) جدا منتشر شده: همگام‌سازی اپ + سرور MCP با ۶۴ ابزار برای Claude و دستیارهای هوش مصنوعی، از جمله زمان‌بندی اینستاگرام هر پروژه. روی اکانت Cloudflare خودت بالا می‌آید و داده‌هایت پیش خودت می‌ماند.
+
+- 📦 کد و آموزش کامل قدم‌به‌قدم انتشار روی Cloudflare و وصل کردن اپ و دستیار: **[mcp-server](mcp-server/README.md)**
+
+ساختهٔ **تورج محسنی** — [torajmohseni.ir](https://torajmohseni.ir)
+
+---
+
 ## نقشه راه
 
 - [x] پروژه، فاز، تسک و زیرتسک با محاسبه خودکار پیشرفت
@@ -491,7 +501,7 @@ claude mcp add --transport http projeban http://<آدرس-گوشی>:35777/mcp \
 
 <div align="center">
 
-ساخته‌شده با ❤️ و وایب‌کدینگ، توسط **[تورج محسنی](https://github.com/ersan0874)**
+ساخته‌شده با ❤️ و وایب‌کدینگ، توسط **[تورج محسنی](https://torajmohseni.ir)** — [torajmohseni.ir](https://torajmohseni.ir)
 
 <sub>© ۲۰۲۶ تورج محسنی. همه حقوق محفوظ است. این مخزن فقط فایل نصبی و راهنما را منتشر می‌کند. Claude نشان تجاری Anthropic است و پروژه‌بان محصول رسمی Anthropic نیست.</sub>
 

@@ -1,0 +1,19 @@
+{
+  "name": "projeban-mcp-server",
+  "version": "1.10.0-beta.1",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --local",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "deploy": "node scripts/deploy.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.3.7",
+    "@cloudflare/workers-types": "^5.20261007.1",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.11",
+    "wrangler": "^4.148.0"
+  },
+  "description": "Projeban MCP + sync server (Cloudflare Worker + D1). Built by Toraj Mohseni — https://torajmohseni.ir"
+}

@@ -1,0 +1,22 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "projeban",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-09-20",
+  "workers_dev": true,
+  "observability": { "enabled": true },
+  "vars": {
+    // Time zone for dates in the MCP tools (get_day, due dates, schedule_task).
+    "TIMEZONE": "Asia/Tehran"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "projeban",
+      // Placeholder for local dev and tests. scripts/deploy.mjs finds or
+      // creates the real database and writes wrangler.deploy.jsonc with its id.
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ]
+}
