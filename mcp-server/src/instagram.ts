@@ -11,7 +11,7 @@
 /// the user turned on "publish from MCP without approval"
 /// (meta 'ig_mcp_direct'). Approving is a phone-only call (X-Device-Key).
 
-import { localDate, localTime, isValidDate, parseHhMm, hhmm } from './time';
+import { localDate, localTime, isValidDate, parseHhMm, hhmm, DEFAULT_TZ } from './time';
 import { MONTHLY_AUTOMATION_RUNS, recyclingBody } from './instagram-auto';
 
 export const ZERNIO_API = 'https://api.zernio.com/v2';
@@ -55,6 +55,45 @@ export async function mcpDirect(db: D1Database): Promise<boolean> {
 
 export async function setMcpDirect(db: D1Database, on: boolean) {
   await setMeta(db, 'ig_mcp_direct', on ? '1' : null);
+}
+
+/** Whether [tz] is an IANA time zone name this runtime knows. */
+export function isTimeZone(tz: unknown): tz is string {
+  if (typeof tz !== 'string' || tz.trim() === '') return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz.trim() });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The time zone Instagram dates and times are read and written in: the one
+ * given with the call, else the one set in the app (meta 'ig_timezone'),
+ * else the server's (Asia/Tehran). Never the phone's clock.
+ */
+export async function igTimeZone(db: D1Database, given: unknown, fallback: string): Promise<string> {
+  if (given != null && given !== '') {
+    if (!isTimeZone(given)) throw new IgError(`Unknown time zone "${String(given)}"; use an IANA name such as Asia/Tehran.`);
+    return given.trim();
+  }
+  const saved = await meta(db, 'ig_timezone');
+  return isTimeZone(saved) ? saved : isTimeZone(fallback) ? fallback : DEFAULT_TZ;
+}
+
+/** Sets the Instagram time zone (null: back to the server's default). */
+export async function setTimeZone(db: D1Database, tz: unknown, fallback: string): Promise<Json> {
+  if (tz != null && tz !== '' && !isTimeZone(tz)) {
+    throw new IgError(`Unknown time zone "${String(tz)}"; use an IANA name such as Asia/Tehran.`);
+  }
+  await setMeta(db, 'ig_timezone', tz == null || tz === '' ? null : (tz as string).trim());
+  return timeNow(await igTimeZone(db, null, fallback));
+}
+
+/** The current date and time in [tz]. */
+export function timeNow(tz: string, now = Date.now()): Json {
+  return { timezone: tz, today: localDate(now, tz), now: localTime(now, tz) };
 }
 
 // ---------------------------------------------------------------- client
@@ -375,6 +414,63 @@ function checkCover(cover: unknown, kind: PostKind | undefined) {
   if (kind && kind !== 'reel') throw new IgError('A cover is only for reels.');
 }
 
+/** Files already in the publishing service's own storage. */
+const OWN_STORAGE = /^https:\/\/media\.zernio\.com\//;
+const COVER_TYPES = ['image/jpeg', 'image/png'];
+const COVER_MAX_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Copies a cover picture from any link into the publishing service's
+ * storage (as the app's upload does), so Instagram can always fetch it.
+ * Throws a clear error when the link is not a JPEG/PNG picture it can read.
+ */
+export async function rehostCover(z: Zernio, cover: string): Promise<string> {
+  if (OWN_STORAGE.test(cover)) return cover;
+  let r: Response;
+  try {
+    r = await fetchMedia(mediaUrl(cover));
+  } catch (e) {
+    throw new IgError(`Cover not saved: its link could not be opened (${String(e)}).`);
+  }
+  const type = (r.headers.get('Content-Type') ?? '').split(';')[0].trim().toLowerCase();
+  if (!r.ok) throw new IgError(`Cover not saved: its link answered HTTP ${r.status}. Give a public JPEG or PNG link.`);
+  if (!COVER_TYPES.includes(type)) {
+    throw new IgError(`Cover not saved: the link is "${type || 'unknown'}", not a JPEG or PNG picture.`);
+  }
+  const bytes = await r.arrayBuffer();
+  if (bytes.byteLength === 0) throw new IgError('Cover not saved: the picture is empty.');
+  if (bytes.byteLength > COVER_MAX_BYTES) throw new IgError('Cover not saved: the picture is over 8 MB.');
+  const name = (new URL(cover).pathname.split('/').pop() || 'cover').replace(/[^\w.-]/g, '_').slice(-60);
+  const filename = /\.(jpe?g|png)$/i.test(name) ? name : `${name}.${type === 'image/png' ? 'png' : 'jpg'}`;
+  const up = await z.req<{ id: string; uploadUrl: string; url?: string; publicUrl?: string }>('POST', '/media/uploads', {
+    body: { filename, contentType: type, size: bytes.byteLength },
+  });
+  const put = await net.fetch(up.uploadUrl, { method: 'PUT', headers: { 'Content-Type': type }, body: bytes });
+  if (!put.ok) throw new IgError(`Cover not saved: copying it to the publishing storage failed (HTTP ${put.status}).`);
+  let url: string | null = null;
+  try {
+    const done = await z.req<{ url?: string; publicUrl?: string }>('POST', `/media/uploads/${encodeURIComponent(up.id)}/complete`, { body: {} });
+    url = done.url ?? done.publicUrl ?? null;
+  } catch {
+    // Some uploads are already complete; the address from the start works.
+  }
+  url ??= up.url ?? up.publicUrl ?? null;
+  if (!url) throw new IgError('Cover not saved: the publishing storage gave no address for it.');
+  return url;
+}
+
+/** After a save: the cover must be on the post, never dropped silently. */
+function confirmCover(post: ZPost, want: string | null | undefined) {
+  if (!want) return;
+  const ig = post.platforms?.find((x) => x.platform === 'instagram');
+  if (ig?.platformOptions?.thumbnailUrl !== want) {
+    throw new IgError(
+      `The post was saved (id ${post.id}) but the publishing service did not keep the cover. ` +
+        'Set it again with instagram_update_post (cover) or in the app.',
+    );
+  }
+}
+
 function mediaType(m: { url: string; type?: string }): 'image' | 'video' {
   if (m.type === 'video' || m.type === 'image') return m.type;
   return /\.(mp4|mov|m4v|webm|avi|mpe?g)(\?|$)/i.test(m.url) ? 'video' : 'image';
@@ -389,6 +485,9 @@ function kindOf(p: ZPost): PostKind {
   return 'post';
 }
 
+/** Published posts leave the queue for the archive. */
+const ARCHIVED = new Set(['published']);
+
 const STATUS_FA: Record<string, string> = {
   draft: 'پیش‌نویس',
   pending_approval: 'منتظر تأیید تو',
@@ -400,17 +499,32 @@ const STATUS_FA: Record<string, string> = {
   cancelled: 'لغو شد',
 };
 
+/**
+ * A small picture for each media item: its own thumbnail, else the picture
+ * itself, else (a video) the reel's cover. A video with none gets null and
+ * the phone shows a frame of the video instead.
+ */
+function thumbOf(m: { type: string; url?: string; thumbnail?: string }, cover: string | null): string | null {
+  if (m.thumbnail) return m.thumbnail;
+  if (m.type === 'image' && m.url) return m.url;
+  return cover;
+}
+
 export function postJson(p: ZPost, tz: string, names: Map<string, string>): Json {
   const ig = p.platforms?.find((x) => x.platform === 'instagram') ?? p.platforms?.[0];
   const at = p.scheduledFor ? Date.parse(p.scheduledFor) : NaN;
   const meta = (p.metadata ?? {}) as Json;
+  const cover = ig?.platformOptions?.thumbnailUrl ?? null;
+  const media = (p.mediaItems ?? []).map((m) => ({ type: m.type, url: m.url ?? null, thumbnail: thumbOf(m, cover) }));
   return {
     id: p.id,
     status: p.status,
     status_fa: STATUS_FA[p.status] ?? p.status,
     kind: kindOf(p),
     caption: p.content ?? '',
-    media: (p.mediaItems ?? []).map((m) => ({ type: m.type, url: m.url ?? null, thumbnail: m.thumbnail ?? null })),
+    media,
+    /** The post's picture in lists: the reel cover, else the first media's. */
+    thumbnail: cover ?? media.find((m) => m.thumbnail)?.thumbnail ?? null,
     scheduled_for: Number.isNaN(at) ? null : new Date(at).toISOString(),
     date: Number.isNaN(at) ? null : localDate(at, tz),
     time: Number.isNaN(at) ? null : localTime(at, tz),
@@ -419,11 +533,13 @@ export function postJson(p: ZPost, tz: string, names: Map<string, string>): Json
     permalink: ig?.platformPostUrl ?? null,
     error: ig?.platformError?.message ?? ig?.errorMessage ?? null,
     from_mcp: meta.via === 'mcp',
-    cover: ig?.platformOptions?.thumbnailUrl ?? null,
+    cover,
+    timezone: tz,
     recycle: p.recycling?.enabled
       ? { every: p.recycling.gap ?? 1, unit: p.recycling.gapFreq ?? 'month', times: p.recycling.expireCount ?? null }
       : null,
     editable: ['draft', 'pending_approval', 'scheduled', 'failed', 'partial', 'cancelled'].includes(p.status),
+    archived: ARCHIVED.has(p.status),
   };
 }
 
@@ -440,7 +556,15 @@ async function names(db: D1Database): Promise<Map<string, string>> {
 export async function queue(
   db: D1Database,
   tz: string,
-  o: { projectId?: string | null; accountId?: string | null; from?: string; days?: number; status?: string },
+  o: {
+    projectId?: string | null;
+    accountId?: string | null;
+    from?: string;
+    days?: number;
+    status?: string;
+    /** Also the published posts (the calendar shows them); the queue leaves them to the archive. */
+    withPublished?: boolean;
+  },
 ): Promise<Json> {
   const z = await Zernio.load(db);
   const ids = await projectAccounts(db, o.projectId ?? null, o.accountId);
@@ -456,7 +580,43 @@ export async function queue(
           sort: 'scheduled-asc',
           limit: 100,
           status: o.status,
-          include: 'metadata',
+          include: 'metadata,platformOptions',
+        },
+      }),
+    ),
+  );
+  const posts: ZPost[] = [];
+  for (const r of pages) for (const p of r.data) if (!posts.some((x) => x.id === p.id)) posts.push(p);
+  const n = await names(db);
+  const out = posts.filter((p) => o.withPublished || o.status || !ARCHIVED.has(p.status)).map((p) => postJson(p, tz, n));
+  out.sort((a, b) => String(a.scheduled_for ?? '9').localeCompare(String(b.scheduled_for ?? '9')));
+  return { posts: out, timezone: tz };
+}
+
+/**
+ * The archive: the project's posts that were scheduled here and have been
+ * published, newest first, from the last [days] days (default 90).
+ */
+export async function archive(
+  db: D1Database,
+  tz: string,
+  o: { projectId?: string | null; accountId?: string | null; days?: number; cursor?: string },
+): Promise<Json> {
+  const z = await Zernio.load(db);
+  const ids = await projectAccounts(db, o.projectId ?? null, o.accountId);
+  const days = Math.min(Math.max(o.days ?? 90, 1), 365);
+  const fromMs = Date.now() - days * 86400_000;
+  const pages = await Promise.all(
+    ids.map((accountId) =>
+      z.req<{ data: ZPost[] }>('GET', '/posts', {
+        query: {
+          accountId,
+          status: 'published',
+          fromDate: new Date(fromMs).toISOString(),
+          toDate: new Date(Date.now() + 86400_000).toISOString(),
+          sort: 'scheduled-desc',
+          limit: 100,
+          include: 'metadata,platformOptions',
         },
       }),
     ),
@@ -465,8 +625,8 @@ export async function queue(
   for (const r of pages) for (const p of r.data) if (!posts.some((x) => x.id === p.id)) posts.push(p);
   const n = await names(db);
   const out = posts.map((p) => postJson(p, tz, n));
-  out.sort((a, b) => String(a.scheduled_for ?? '9').localeCompare(String(b.scheduled_for ?? '9')));
-  return { posts: out };
+  out.sort((a, b) => String(b.scheduled_for ?? '').localeCompare(String(a.scheduled_for ?? '')));
+  return { posts: out, timezone: tz };
 }
 
 function validate(i: PostInput, creating: boolean) {
@@ -506,11 +666,12 @@ export async function createPost(
   const needsApproval = via === 'mcp' && !(await mcpDirect(db));
   const kind = i.kind ?? (i.media!.length > 1 ? 'carousel' : 'post');
   checkCover(i.cover, kind);
+  const cover = i.cover ? await rehostCover(z, i.cover) : null;
   const media = kind === 'story' ? i.media!.slice(0, 1) : i.media!;
   const body: Json = {
     content: i.caption ?? '',
     mediaItems: media.map((m) => ({ type: mediaType(m), url: m.url })),
-    platforms: [igEntry(acc, kind, i.cover)],
+    platforms: [igEntry(acc, kind, cover)],
     // No profileId: Zernio files a platform-less draft under profileId and
     // (v2) rejects profileId together with platforms:
     // "profileId files a draft with no platforms: send isDraft true and
@@ -521,12 +682,16 @@ export async function createPost(
     ...(i.recycle ? { recycling: recyclingBody(i.recycle) } : {}),
   };
   const r = await z.req<ZPost | { post: ZPost }>('POST', '/posts', { body });
-  const post = 'post' in r ? r.post : r;
+  const created = 'post' in r ? r.post : r;
+  // The answer leaves out platformOptions (story, cover): read the post
+  // back to show and check them.
+  const post = await getPost(z, created.id).catch(() => created);
+  confirmCover(post, cover);
   return { ...postJson(post, tz, await names(db)), needs_phone_approval: needsApproval };
 }
 
 async function getPost(z: Zernio, id: string): Promise<ZPost> {
-  const r = await z.req<ZPost | { post: ZPost }>('GET', `/posts/${encodeURIComponent(id)}`, { query: { include: 'metadata' } });
+  const r = await z.req<ZPost | { post: ZPost }>('GET', `/posts/${encodeURIComponent(id)}`, { query: { include: 'metadata,platformOptions' } });
   return 'post' in r ? r.post : r;
 }
 
@@ -535,6 +700,7 @@ export async function updatePost(db: D1Database, tz: string, postId: string, i: 
   const z = await Zernio.load(db);
   const cur = await getPost(z, postId);
   const body: Json = {};
+  let newCover: string | null = null;
   if (i.caption != null) body.content = i.caption;
   if (i.media) {
     if (i.media.length === 0) throw new IgError('Instagram needs at least one photo or video.');
@@ -550,15 +716,17 @@ export async function updatePost(db: D1Database, tz: string, postId: string, i: 
     const kind = i.kind ?? kindOf(cur);
     checkCover(i.cover, kind);
     if (ig) {
-      const cover = i.cover !== undefined ? i.cover : (ig.platformOptions?.thumbnailUrl ?? null);
-      body.platforms = [igEntry(ig.accountId, kind, cover)];
+      newCover = i.cover !== undefined ? (i.cover ? await rehostCover(z, i.cover) : null) : (ig.platformOptions?.thumbnailUrl ?? null);
+      if (kind !== 'reel') newCover = null;
+      body.platforms = [igEntry(ig.accountId, kind, newCover)];
     }
   }
   // A change over MCP to a post that was already approved asks again.
   if (via === 'mcp' && cur.status === 'scheduled' && !(await mcpDirect(db))) body.requiresApproval = true;
   if (Object.keys(body).length === 0) throw new IgError('Nothing to change.');
-  const r = await z.req<ZPost | { post: ZPost }>('PATCH', `/posts/${encodeURIComponent(postId)}`, { body });
-  const post = 'post' in r ? r.post : r;
+  await z.req('PATCH', `/posts/${encodeURIComponent(postId)}`, { body });
+  const post = await getPost(z, postId);
+  if (body.platforms) confirmCover(post, newCover);
   return postJson(post, tz, await names(db));
 }
 
@@ -823,7 +991,7 @@ export async function commentedPosts(db: D1Database, o: { projectId?: string | n
  * remaining limits and the queue.
  */
 export async function overview(db: D1Database, tz: string, projectId: string): Promise<Json> {
-  const st = await status(db);
+  const st = await status(db, tz);
   if (!st.configured) return { status: st };
   const hasPages = (await links(db, projectId)).length > 0;
   const [accounts, lim, q] = await Promise.all([
@@ -831,7 +999,7 @@ export async function overview(db: D1Database, tz: string, projectId: string): P
     limits(db, hasPages ? projectId : null),
     hasPages ? queue(db, tz, { projectId }) : Promise.resolve({ posts: [] }),
   ]);
-  return { status: st, accounts, limits: lim, queue: q };
+  return { status: st, accounts, limits: lim, queue: q, time: timeNow(tz) };
 }
 
 // ------------------------------------------------------------ the page
@@ -949,10 +1117,15 @@ export async function hideComment(db: D1Database, commentId: string, hide: boole
 // -------------------------------------------------------------- overview
 
 /** What the app and get_status show: set up?, direct MCP?, pages per project. */
-export async function status(db: D1Database): Promise<Json> {
+export async function status(db: D1Database, tz?: string): Promise<Json> {
   const ok = await configured(db);
   const ls = await links(db);
   const byProject: Record<string, string[]> = {};
   for (const l of ls) (byProject[l.project_id] ??= []).push(l.username || l.account_id);
-  return { configured: ok, mcp_publish_without_approval: await mcpDirect(db), pages_by_project: byProject };
+  return {
+    configured: ok,
+    mcp_publish_without_approval: await mcpDirect(db),
+    pages_by_project: byProject,
+    ...(tz ? { time: timeNow(tz) } : {}),
+  };
 }

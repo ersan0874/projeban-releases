@@ -45,12 +45,16 @@ export function ruleInput(b: Body): auto.RuleInput {
 
 const PHONE_ONLY = new Set(['set_key', 'clear_key', 'approve', 'set_mcp_direct']);
 
-export async function igApi(db: D1Database, tz: string, b: Body, origin: string, phone: () => Promise<boolean>): Promise<unknown> {
+export async function igApi(db: D1Database, serverTz: string, b: Body, origin: string, phone: () => Promise<boolean>): Promise<unknown> {
   const op = s(b, 'op');
   if (PHONE_ONLY.has(op) && !(await phone())) throw new IgError('Only the registered phone can do this.');
+  if (op === 'set_timezone') return ig.setTimeZone(db, b.timezone, serverTz);
+  // Dates and times in the app's chosen time zone (sent with each call),
+  // never the phone's clock.
+  const tz = await ig.igTimeZone(db, b.timezone, serverTz);
   switch (op) {
     case 'status':
-      return ig.status(db);
+      return ig.status(db, tz);
     case 'overview':
       return ig.overview(db, tz, s(b, 'project_id'));
     case 'set_key':
@@ -76,6 +80,13 @@ export async function igApi(db: D1Database, tz: string, b: Body, origin: string,
         projectId: o(b, 'project_id'),
         accountId: o(b, 'account_id'),
         from: o(b, 'from'),
+        days: typeof b.days === 'number' ? b.days : undefined,
+        withPublished: b.with_published === true,
+      });
+    case 'archive':
+      return ig.archive(db, tz, {
+        projectId: o(b, 'project_id'),
+        accountId: o(b, 'account_id'),
         days: typeof b.days === 'number' ? b.days : undefined,
       });
     case 'create_post':

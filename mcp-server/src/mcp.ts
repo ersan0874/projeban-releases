@@ -36,7 +36,10 @@ type Json = Record<string, unknown>;
 interface Ctx {
   store: Store;
   db: D1Database;
+  /** For instagram_* tools: the Instagram time zone of this call. */
   tz: string;
+  /** The server's own time zone (env TIMEZONE). */
+  serverTz: string;
   /** This server's origin, for links back to it. */
   origin: string;
   /** What the app shares beyond projects/tasks/ideas. */
@@ -865,7 +868,7 @@ const TOOLS: Tool[] = [
         // The project's scheduled Instagram posts, on their days.
         if ((await ig.configured(db)) && (await ig.links(db, projectId)).length > 0) {
           try {
-            const q = (await ig.queue(db, tz, { projectId, from, days: n })) as { posts: Json[] };
+            const q = (await ig.queue(db, tz, { projectId, from, days: n, withPublished: true })) as { posts: Json[] };
             for (const d of days as Json[]) d.instagram = q.posts.filter((x) => x.date === d.date);
           } catch (e) {
             out.instagram_error = (e as Error).message;
@@ -1340,9 +1343,10 @@ const TOOLS: Tool[] = [
     name: 'instagram_status',
     description:
       'Instagram setup: whether the app has connected the publishing service, ' +
-      'whether posts from MCP publish without phone approval, and the pages of each project.',
+      'whether posts from MCP publish without phone approval, the pages of each project, and the Instagram ' +
+      'time zone with its current date and time.',
     properties: {},
-    run: (_a, { db }) => ig.status(db),
+    run: (_a, { db, tz }) => ig.status(db, tz),
   },
   {
     name: 'instagram_accounts',
@@ -1396,8 +1400,10 @@ const TOOLS: Tool[] = [
   {
     name: 'instagram_queue',
     description:
-      "A project's Instagram posts (queue): scheduled, waiting for approval, published and failed, " +
-      'soonest first, with date/time in the user’s time zone. Default: from 3 days ago for 60 days.',
+      "A project's Instagram queue: posts scheduled, waiting for approval, publishing and failed, " +
+      'soonest first, with date/time in the Instagram time zone (default Asia/Tehran). Published posts ' +
+      'leave the queue: see instagram_archive. Each post has thumbnail (its picture: the reel cover or ' +
+      'the first photo) and cover. Default: from 3 days ago for 60 days.',
     properties: {
       project_id: str('Project id'),
       account_id: str('Only this page (optional)'),
@@ -1414,10 +1420,42 @@ const TOOLS: Tool[] = [
       }),
   },
   {
+    name: 'instagram_archive',
+    description:
+      "A project's published Instagram posts (the archive: posts scheduled here that have been published), " +
+      'newest first, with their Instagram link, thumbnail and cover. Default: the last 90 days.',
+    properties: {
+      project_id: str('Project id'),
+      account_id: str('Only this page (optional)'),
+      days: { type: 'integer', minimum: 1, maximum: 365, description: 'Days back; default 90' },
+    },
+    required: ['project_id'],
+    run: (a, { store, db, tz }) =>
+      ig.archive(db, tz, {
+        projectId: getProject(store, a).id,
+        accountId: optStr(a, 'account_id'),
+        days: optInt(a, 'days', 1, 365) ?? undefined,
+      }),
+  },
+  {
+    name: 'instagram_set_timezone',
+    description:
+      'Set the time zone that Instagram dates and times are read and scheduled in (the same setting as in ' +
+      'the app; default Asia/Tehran). Give an IANA name such as Asia/Tehran or Europe/Berlin; empty goes back ' +
+      'to the default. Any single instagram_* call can also take its own timezone.',
+    properties: { timezone: str('IANA time zone name, e.g. Asia/Tehran; empty for the default') },
+    required: ['timezone'],
+    async run(a, { db, serverTz, log }) {
+      const out = await ig.setTimeZone(db, a.timezone, serverTz);
+      log(`منطقهٔ زمانی اینستاگرام: ${out.timezone}`);
+      return out;
+    },
+  },
+  {
     name: 'instagram_create_post',
     description:
-      'Schedule an Instagram post, reel, story or carousel for a project page at date/time (user’s ' +
-      'time zone). media_urls must be public http(s) links to photos/videos. Unless the user turned ' +
+      'Schedule an Instagram post, reel, story or carousel for a project page at date/time (in the ' +
+      'Instagram time zone, default Asia/Tehran; or pass timezone). media_urls must be public http(s) links to photos/videos. Unless the user turned ' +
       'on direct publishing, the post waits for their approval on the phone (needs_phone_approval) ' +
       'and is never published before that. It also shows in the project calendar.',
     properties: {
@@ -1428,7 +1466,10 @@ const TOOLS: Tool[] = [
       media_urls: { type: 'array', items: { type: 'string' }, description: 'Public photo/video URLs, in order' },
       date: str("'YYYY-MM-DD'"),
       time: str("'HH:MM' 24-hour; default 12:00"),
-      cover: str('Reels only: public https link to a separate cover picture'),
+      cover: str(
+        'Reels only: public https link to a separate cover picture (JPEG or PNG, up to 8 MB). It is copied to the ' +
+          'publishing storage; if it cannot be, the call fails with the reason.',
+      ),
       recycle: {
         type: 'object',
         description: 'Optional: re-post it every N weeks/months: { every, unit: week|month, times }',
@@ -1459,7 +1500,7 @@ const TOOLS: Tool[] = [
       media_urls: { type: 'array', items: { type: 'string' }, description: 'Replace the media' },
       date: str("New 'YYYY-MM-DD'"),
       time: str("New 'HH:MM'"),
-      cover: str('Reels: https link to a new cover picture; empty string removes it'),
+      cover: str('Reels: https link to a new cover picture (JPEG/PNG, copied to the publishing storage); empty string removes it'),
     },
     required: ['post_id'],
     async run(a, { db, tz, log }) {
@@ -1697,13 +1738,21 @@ export const TOOL_NAMES
 
  = TOOLS.map((t) => t.name);
 
+/** Every Instagram tool can take its own time zone for dates and times. */
+const takesTimeZone = (name: string) => name.startsWith('instagram_') && name !== 'instagram_set_timezone';
+
+const TIMEZONE_ARG = str(
+  'Optional IANA time zone for the dates and times of this call (e.g. Asia/Tehran); default: the Instagram time ' +
+    'zone set in the app (Asia/Tehran unless changed), never the phone’s clock',
+);
+
 function toolSchema(t: Tool) {
   return {
     name: t.name,
     description: t.description,
     inputSchema: {
       type: 'object',
-      properties: t.properties,
+      properties: takesTimeZone(t.name) ? { ...t.properties, timezone: TIMEZONE_ARG } : t.properties,
       ...(t.required && t.required.length > 0 ? { required: t.required } : {}),
     },
   };
@@ -1788,7 +1837,8 @@ export class McpHandler {
     const store = await Store.load(this.db);
     let summary: string | null = null;
     try {
-      const out = await tool.run(args, { store, db: this.db, tz: this.tz, origin: this.origin, shared: { vault: store.vaultShared }, log: (s) => (summary = s) });
+      const tz = takesTimeZone(tool.name) ? await ig.igTimeZone(this.db, args.timezone, this.tz) : this.tz;
+      const out = await tool.run(args, { store, db: this.db, tz, serverTz: this.tz, origin: this.origin, shared: { vault: store.vaultShared }, log: (s) => (summary = s) });
       if (summary !== null || store.hasChanges) await store.flush(tool.name, (summary ?? '').slice(0, 300));
       return {
         content: [{ type: 'text', text: JSON.stringify(out, null, 1) }],
