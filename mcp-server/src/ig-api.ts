@@ -5,6 +5,7 @@
 
 import * as ig from './instagram';
 import * as auto from './instagram-auto';
+import * as page from './instagram-page';
 import { IgError, type PostInput } from './instagram';
 
 type Body = Record<string, unknown>;
@@ -26,6 +27,12 @@ export function postInput(b: Body): PostInput {
     time: o(b, 'time'),
     recycle: b.recycle && typeof b.recycle === 'object' ? (b.recycle as PostInput['recycle']) : undefined,
     cover: b.cover === null || b.cover === '' ? null : typeof b.cover === 'string' ? b.cover : undefined,
+    trial:
+      b.trial === null || b.trial === '' || b.trial === 'none' || b.trial === false
+        ? null
+        : typeof b.trial === 'string'
+          ? (b.trial as PostInput['trial'])
+          : undefined,
   };
 }
 
@@ -110,7 +117,31 @@ export async function igApi(db: D1Database, serverTz: string, b: Body, origin: s
     case 'send_message':
       return ig.sendMessage(db, s(b, 'conversation_id'), s(b, 'text'));
     case 'page_posts':
-      return ig.pagePosts(db, { projectId: o(b, 'project_id'), accountId: o(b, 'account_id'), cursor: o(b, 'cursor') });
+      return page.pagePosts(db, tz, {
+        projectId: o(b, 'project_id'),
+        accountId: o(b, 'account_id'),
+        cursor: o(b, 'cursor'),
+        kind: o(b, 'kind'),
+        sync: b.sync !== false,
+      });
+    case 'post_stats':
+      return page.postStats(db, tz, { accountId: s(b, 'account_id'), postId: s(b, 'post_id'), story: b.story === true });
+    case 'mark_trial':
+      return page.markTrial(db, tz, {
+        accountId: s(b, 'account_id'),
+        postId: s(b, 'post_id'),
+        on: b.on !== false,
+        graduated: typeof b.graduated === 'boolean' ? b.graduated : null,
+        strategy: o(b, 'strategy') ?? null,
+      });
+    case 'trial_stats':
+      return page.trialStats(db, tz, {
+        projectId: o(b, 'project_id'),
+        accountId: o(b, 'account_id'),
+        days: typeof b.days === 'number' ? b.days : undefined,
+      });
+    case 'mark_read':
+      return ig.markRead(db, s(b, 'conversation_id'));
     case 'unread':
       return ig.unreadConversations(db);
     case 'commented_posts':

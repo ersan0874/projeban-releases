@@ -3,6 +3,7 @@ import { BRANCH_PRESETS, DEFAULT_STAGES } from './categories';
 import * as ig from './instagram';
 import { postInput, ruleInput } from './ig-api';
 import * as auto from './instagram-auto';
+import * as page from './instagram-page';
 import { insertRequest, requestAndWait, VAULT_FIELDS } from './vault';
 import { addDays, jalali, weekdayFa } from './time';
 import { hhmm, isValidDate, localDate, localTime, DUE_HOUR, DUE_MINUTE, parseDue, parseHhMm, today } from './time';
@@ -1470,6 +1471,13 @@ const TOOLS: Tool[] = [
         'Reels only: public https link to a separate cover picture (JPEG or PNG, up to 8 MB). It is copied to the ' +
           'publishing storage; if it cannot be, the call fails with the reason.',
       ),
+      trial: enumOf(
+        ['manual', 'performance'],
+        'Reels only: publish as a TRIAL reel, shown to non-followers first and not on the profile grid until it graduates. ' +
+          'manual: the user graduates it in the Instagram app; performance: Instagram graduates it if it does well. ' +
+          'Instagram never reports trial status or graduation back. Needs 200+ followers; Instagram sometimes refuses ' +
+          'trials for about a day (the post then fails; it is never re-sent as a normal reel).',
+      ),
       recycle: {
         type: 'object',
         description: 'Optional: re-post it every N weeks/months: { every, unit: week|month, times }',
@@ -1501,6 +1509,7 @@ const TOOLS: Tool[] = [
       date: str("New 'YYYY-MM-DD'"),
       time: str("New 'HH:MM'"),
       cover: str('Reels: https link to a new cover picture (JPEG/PNG, copied to the publishing storage); empty string removes it'),
+      trial: enumOf(['manual', 'performance', 'none'], 'Reels: make it a trial reel (manual/performance) or a normal reel (none)'),
     },
     required: ['post_id'],
     async run(a, { db, tz, log }) {
@@ -1522,7 +1531,9 @@ const TOOLS: Tool[] = [
   },
   {
     name: 'instagram_conversations',
-    description: "Instagram direct messages of a project's pages (or one page), newest first.",
+    description:
+      "Instagram direct messages of a project's pages (or one page), newest first; unread = unread incoming messages " +
+      '(0 when read). Reading them here does not mark them read: use instagram_mark_read.',
     properties: { project_id: str('Project id'), account_id: str('Only this page'), cursor: str('next_cursor of the previous page') },
     run(a, { store, db }) {
       return ig.conversations(db, {
@@ -1531,6 +1542,13 @@ const TOOLS: Tool[] = [
         cursor: optStr(a, 'cursor'),
       });
     },
+  },
+  {
+    name: 'instagram_mark_read',
+    description: 'Mark an Instagram conversation read in Projeban (the contact gets no "seen" receipt).',
+    properties: { conversation_id: str('Conversation id') },
+    required: ['conversation_id'],
+    run: (a, { db }) => ig.markRead(db, reqStr(a, 'conversation_id')),
   },
   {
     name: 'instagram_messages',
@@ -1561,11 +1579,82 @@ const TOOLS: Tool[] = [
   {
     name: 'instagram_page_posts',
     description:
-      "Everything a project's Instagram pages have published (also posted outside Projeban), newest first: kind (post/reel/carousel), caption, link, thumbnail and media. post_id works with instagram_comments.",
-    properties: { project_id: str('Project id'), account_id: str('Only this page'), cursor: str('next_cursor of the previous page (one page only)') },
+      "Everything a project's Instagram pages have published (also posted straight in the Instagram app), newest first: " +
+      'kind (post/reel/carousel/story), caption, link, thumbnail, media, metrics (views, reach, likes, comments, shares, ' +
+      'saves, engagement_rate, follows, profile_views, avg_watch_ms, skip_rate; null = not reported yet, NOT zero) and ' +
+      'trial (set when the reel is a trial). The first page first asks Instagram for the newest posts (at most once a ' +
+      'minute per page); sync says when the list was last refreshed and whether that failed. post_id works with ' +
+      'instagram_comments, instagram_post_stats and instagram_mark_trial.',
+    properties: {
+      project_id: str('Project id'),
+      account_id: str('Only this page'),
+      kind: enumOf(['post', 'reel', 'carousel', 'story', 'trial'], 'Only this kind (trial: trial reels)'),
+      cursor: str('next_cursor of the previous page (one page only)'),
+    },
     required: ['project_id'],
-    run: (a, { store, db }) =>
-      ig.pagePosts(db, { projectId: getProject(store, a).id, accountId: optStr(a, 'account_id'), cursor: optStr(a, 'cursor') }),
+    run: (a, { store, db, tz }) =>
+      page.pagePosts(db, tz, {
+        projectId: getProject(store, a).id,
+        accountId: optStr(a, 'account_id'),
+        kind: optStr(a, 'kind'),
+        cursor: optStr(a, 'cursor'),
+      }),
+  },
+  {
+    name: 'instagram_post_stats',
+    description:
+      "One published post's numbers (null = not reported yet; Instagram reach can lag ~24 h). For a story " +
+      '(story=true) also its story insights: views, reach, replies, shares, follows, profile_views and navigation ' +
+      '(taps_forward, taps_back, exits, swipes_forward; only known while the story is live or from its end report).',
+    properties: {
+      account_id: str('Page account_id'),
+      post_id: str('post_id from instagram_page_posts'),
+      story: { type: 'boolean', description: 'true for a story' },
+    },
+    required: ['account_id', 'post_id'],
+    run: (a, { db, tz }) => page.postStats(db, tz, { accountId: reqStr(a, 'account_id'), postId: reqStr(a, 'post_id'), story: optBool(a, 'story') === true }),
+  },
+  {
+    name: 'instagram_mark_trial',
+    description:
+      'Mark a published reel as a trial reel (or unmark it with on=false), e.g. a trial the user published by hand in the ' +
+      'Instagram app: Instagram reports no trial flag, so only marked reels and trials published from Projeban count as ' +
+      'trials in instagram_trial_stats. graduated=true records that the user graduated it in the app (Instagram does ' +
+      'not report graduation). Only on the user’s word; never guess.',
+    properties: {
+      account_id: str('Page account_id'),
+      post_id: str('post_id from instagram_page_posts'),
+      on: { type: 'boolean', description: 'false removes the mark; default true' },
+      graduated: { type: 'boolean', description: 'true: graduated in the Instagram app; false: not (yet)' },
+      strategy: enumOf(['manual', 'performance'], 'How it graduates, if known'),
+    },
+    required: ['account_id', 'post_id'],
+    async run(a, { db, tz, log }) {
+      const out = await page.markTrial(db, tz, {
+        accountId: reqStr(a, 'account_id'),
+        postId: reqStr(a, 'post_id'),
+        on: optBool(a, 'on') !== false,
+        graduated: optBool(a, 'graduated') ?? null,
+        strategy: optStr(a, 'strategy') ?? null,
+      });
+      log(out.trial ? 'علامت ریل ترایال' : 'حذف علامت ترایال');
+      return out;
+    },
+  },
+  {
+    name: 'instagram_trial_stats',
+    description:
+      "Trial reels beside normal reels over the last days (default 90): each trial reel's numbers (most viewed first), " +
+      'and count, totals and averages of both groups (views, reach, likes, comments, shares, saves, follows, skip_rate, ' +
+      'avg_watch_ms...). collecting counts reels whose numbers are not reported yet.',
+    properties: {
+      project_id: str('Project id'),
+      account_id: str('Only this page'),
+      days: { type: 'integer', minimum: 7, maximum: 365, description: 'Days back; default 90' },
+    },
+    required: ['project_id'],
+    run: (a, { store, db, tz }) =>
+      page.trialStats(db, tz, { projectId: getProject(store, a).id, accountId: optStr(a, 'account_id'), days: optInt(a, 'days', 7, 365) ?? undefined }),
   },
   {
     name: 'instagram_media_check',

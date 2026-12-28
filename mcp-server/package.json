@@ -1,6 +1,6 @@
 {
   "name": "projeban-mcp-server",
-  "version": "1.11.0-beta.1",
+  "version": "1.12.0-beta.1",
   "type": "module",
   "scripts": {
     "dev": "wrangler dev --local",

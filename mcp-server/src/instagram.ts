@@ -31,16 +31,16 @@ export const net = { fetch: (input: RequestInfo, init?: RequestInit) => fetch(in
 
 export class IgError extends Error {}
 
-type Json = Record<string, unknown>;
+export type Json = Record<string, unknown>;
 
 // ------------------------------------------------------------- settings
 
-async function meta(db: D1Database, key: string): Promise<string | null> {
+export async function meta(db: D1Database, key: string): Promise<string | null> {
   const r = await db.prepare(`SELECT value FROM meta WHERE key = ?1`).bind(key).first<{ value: string }>();
   return r?.value == null ? null : String(r.value);
 }
 
-async function setMeta(db: D1Database, key: string, value: string | null) {
+export async function setMeta(db: D1Database, key: string, value: string | null) {
   if (value == null) await db.prepare(`DELETE FROM meta WHERE key = ?1`).bind(key).run();
   else
     await db
@@ -384,8 +384,11 @@ interface ZPost {
     platformPostUrl?: string | null;
     platformError?: { message?: string | null } | null;
     errorMessage?: string | null;
-    platformOptions?: { contentType?: string; thumbnailUrl?: string } | null;
+    platformPostId?: string | null;
+    isTrialReel?: boolean;
+    platformOptions?: { contentType?: string; thumbnailUrl?: string; trialParams?: { graduationStrategy?: string } } & Json | null;
   }[];
+  isTrialReel?: boolean;
   metadata?: Json | null;
   recycling?: { enabled?: boolean; gap?: number; gapFreq?: string; expireCount?: number | null } | null;
 }
@@ -400,12 +403,41 @@ export interface PostInput {
   recycle?: { every?: number; unit?: string; times?: number | null } | null;
   /** Reels: a separate cover picture (an uploaded image's url); null removes it. */
   cover?: string | null;
+  /** Reels: publish as a trial reel (shown to non-followers first); null makes it a normal reel. */
+  trial?: Trial | null;
 }
 
-function igEntry(accountId: string, kind: PostKind, cover?: string | null): Json {
+export const TRIALS = ['manual', 'performance'] as const;
+export type Trial = (typeof TRIALS)[number];
+const GRADUATION: Record<Trial, string> = { manual: 'MANUAL', performance: 'SS_PERFORMANCE' };
+
+/** What a stored post asked for: a trial reel graduated by hand or by Instagram, or none. */
+export function trialOf(ig: { isTrialReel?: boolean; platformOptions?: { trialParams?: { graduationStrategy?: string } } | null } | undefined): Trial | null {
+  const g = ig?.platformOptions?.trialParams?.graduationStrategy;
+  if (g === 'MANUAL') return 'manual';
+  if (g === 'SS_PERFORMANCE') return 'performance';
+  return null;
+}
+
+function checkTrial(trial: unknown, kind: PostKind | undefined) {
+  if (trial == null) return;
+  if (!TRIALS.includes(trial as Trial)) throw new IgError(`trial must be one of: ${TRIALS.join(', ')}`);
+  if (kind && kind !== 'reel') throw new IgError('A trial is only for reels (exactly one video).');
+}
+
+/**
+ * The Instagram entry of a post. Options merge: a trial reel with a cover
+ * sends both; [base] keeps the other options a stored post already has.
+ */
+export function igEntry(accountId: string, kind: PostKind, cover?: string | null, trial?: Trial | null, base?: Json | null): Json {
   if (kind === 'story') return { platform: 'instagram', accountId, platformOptions: { contentType: 'story' } };
-  if (kind === 'reel' && cover) return { platform: 'instagram', accountId, platformOptions: { thumbnailUrl: cover } };
-  return { platform: 'instagram', accountId };
+  const opts: Json = { ...(base ?? {}) };
+  delete opts.contentType;
+  delete opts.thumbnailUrl;
+  delete opts.trialParams;
+  if (kind === 'reel' && cover) opts.thumbnailUrl = cover;
+  if (kind === 'reel' && trial) opts.trialParams = { graduationStrategy: GRADUATION[trial] };
+  return Object.keys(opts).length > 0 ? { platform: 'instagram', accountId, platformOptions: opts } : { platform: 'instagram', accountId };
 }
 
 function checkCover(cover: unknown, kind: PostKind | undefined) {
@@ -457,6 +489,18 @@ export async function rehostCover(z: Zernio, cover: string): Promise<string> {
   url ??= up.url ?? up.publicUrl ?? null;
   if (!url) throw new IgError('Cover not saved: the publishing storage gave no address for it.');
   return url;
+}
+
+/** After a save: a requested trial must be on the post, never a normal reel by accident. */
+function confirmTrial(post: ZPost, want: Trial | null | undefined) {
+  if (!want) return;
+  const ig = post.platforms?.find((x) => x.platform === 'instagram');
+  if (trialOf(ig) !== want) {
+    throw new IgError(
+      `The post was saved (id ${post.id}) but the publishing service did not keep the trial setting, so it would publish ` +
+        'as a NORMAL reel. Delete it or set trial again with instagram_update_post before it publishes.',
+    );
+  }
 }
 
 /** After a save: the cover must be on the post, never dropped silently. */
@@ -534,6 +578,8 @@ export function postJson(p: ZPost, tz: string, names: Map<string, string>): Json
     error: ig?.platformError?.message ?? ig?.errorMessage ?? null,
     from_mcp: meta.via === 'mcp',
     cover,
+    trial: trialOf(ig),
+    platform_post_id: ig?.platformPostId ?? null,
     timezone: tz,
     recycle: p.recycling?.enabled
       ? { every: p.recycling.gap ?? 1, unit: p.recycling.gapFreq ?? 'month', times: p.recycling.expireCount ?? null }
@@ -543,7 +589,7 @@ export function postJson(p: ZPost, tz: string, names: Map<string, string>): Json
   };
 }
 
-async function names(db: D1Database): Promise<Map<string, string>> {
+export async function names(db: D1Database): Promise<Map<string, string>> {
   const m = new Map<string, string>();
   for (const l of await links(db)) if (l.username) m.set(l.account_id, l.username);
   return m;
@@ -666,12 +712,14 @@ export async function createPost(
   const needsApproval = via === 'mcp' && !(await mcpDirect(db));
   const kind = i.kind ?? (i.media!.length > 1 ? 'carousel' : 'post');
   checkCover(i.cover, kind);
+  checkTrial(i.trial, kind);
+  if (i.trial && (i.media!.length !== 1 || mediaType(i.media![0]) !== 'video')) throw new IgError('A trial is only for reels (exactly one video).');
   const cover = i.cover ? await rehostCover(z, i.cover) : null;
   const media = kind === 'story' ? i.media!.slice(0, 1) : i.media!;
   const body: Json = {
     content: i.caption ?? '',
     mediaItems: media.map((m) => ({ type: mediaType(m), url: m.url })),
-    platforms: [igEntry(acc, kind, cover)],
+    platforms: [igEntry(acc, kind, cover, i.trial ?? null)],
     // No profileId: Zernio files a platform-less draft under profileId and
     // (v2) rejects profileId together with platforms:
     // "profileId files a draft with no platforms: send isDraft true and
@@ -686,6 +734,7 @@ export async function createPost(
   // The answer leaves out platformOptions (story, cover): read the post
   // back to show and check them.
   const post = await getPost(z, created.id).catch(() => created);
+  confirmTrial(post, i.trial);
   confirmCover(post, cover);
   return { ...postJson(post, tz, await names(db)), needs_phone_approval: needsApproval };
 }
@@ -711,14 +760,21 @@ export async function updatePost(db: D1Database, tz: string, postId: string, i: 
     body.scheduledFor = `${i.date ?? localDate(at, tz)}T${i.time ? hhmm(parseHhMm(i.time)!) : localTime(at, tz)}`;
     body.timezone = tz;
   }
-  if (i.kind != null || i.cover !== undefined) {
+  let newTrial: Trial | null = null;
+  if (i.kind != null || i.cover !== undefined || i.trial !== undefined) {
     const ig = cur.platforms?.find((x) => x.platform === 'instagram');
     const kind = i.kind ?? kindOf(cur);
     checkCover(i.cover, kind);
+    checkTrial(i.trial, kind);
     if (ig) {
       newCover = i.cover !== undefined ? (i.cover ? await rehostCover(z, i.cover) : null) : (ig.platformOptions?.thumbnailUrl ?? null);
-      if (kind !== 'reel') newCover = null;
-      body.platforms = [igEntry(ig.accountId, kind, newCover)];
+      // A queued trial reel stays a trial when its caption, time or cover changes.
+      newTrial = i.trial !== undefined ? i.trial : trialOf(ig);
+      if (kind !== 'reel') {
+        newCover = null;
+        newTrial = null;
+      }
+      body.platforms = [igEntry(ig.accountId, kind, newCover, newTrial, ig.platformOptions ?? null)];
     }
   }
   // A change over MCP to a post that was already approved asks again.
@@ -726,7 +782,10 @@ export async function updatePost(db: D1Database, tz: string, postId: string, i: 
   if (Object.keys(body).length === 0) throw new IgError('Nothing to change.');
   await z.req('PATCH', `/posts/${encodeURIComponent(postId)}`, { body });
   const post = await getPost(z, postId);
-  if (body.platforms) confirmCover(post, newCover);
+  if (body.platforms) {
+    confirmTrial(post, newTrial);
+    confirmCover(post, newCover);
+  }
   return postJson(post, tz, await names(db));
 }
 
@@ -864,9 +923,12 @@ export async function proxyImage(u: string | null, range?: string | null): Promi
 export async function mediaCheck(db: D1Database, o: { url?: string | null; projectId?: string | null }): Promise<Json> {
   let u = o.url ?? null;
   if (!u && o.projectId) {
-    const r = await pagePosts(db, { projectId: o.projectId });
-    const first = (r.posts as Json[])[0];
-    u = (first?.thumbnail as string | null) ?? null;
+    const [accountId] = await projectAccounts(db, o.projectId);
+    const z = await Zernio.load(db);
+    const r = await z.req<{ data: { thumbnailUrl?: string | null; mediaItems?: { url?: string | null }[] }[] }>('GET', '/external-posts', {
+      query: { accountId, limit: 1 },
+    });
+    u = r.data[0]?.thumbnailUrl ?? r.data[0]?.mediaItems?.[0]?.url ?? null;
   }
   if (!u) throw new IgError('Give url, or project_id of a project with a page that has posts.');
   const url = mediaUrl(u);
@@ -908,7 +970,13 @@ export async function conversations(
   let next: string | null = null;
   for (const accountId of ids) {
     const r = await z.req<{ data: Json[]; pagination?: { nextCursor?: string; hasMore?: boolean } }>('GET', '/conversations', {
-      query: { accountId, limit: 30, cursor: ids.length === 1 ? o.cursor : undefined, unread: o.unread ? 'true' : undefined },
+      query: {
+        accountId,
+        limit: 30,
+        cursor: ids.length === 1 ? o.cursor : undefined,
+        unread: o.unread ? 'true' : undefined,
+        include: 'unreadCount',
+      },
     });
     for (const c of r.data) {
       out.push({
@@ -919,7 +987,7 @@ export async function conversations(
         with_name: c.participantName ?? null,
         last_message: c.lastMessage ?? '',
         updated_at: c.updatedTime ?? c.updatedAt ?? null,
-        unread: c.unreadCount ?? null,
+        unread: typeof c.unreadCount === 'number' ? c.unreadCount : 0,
         url: c.url ?? null,
       });
     }
@@ -957,6 +1025,19 @@ export async function sendMessage(db: D1Database, conversationId: string, text: 
   const z = await Zernio.load(db);
   await z.req('POST', '/messages', { body: { conversationId, message: text } });
   return { sent: true, conversation_id: conversationId };
+}
+
+/**
+ * Marks a conversation read in the publishing service only: the contact
+ * gets no "seen" receipt (sendReceipt=false).
+ */
+export async function markRead(db: D1Database, conversationId: string): Promise<Json> {
+  const z = await Zernio.load(db);
+  const r = await z.req<{ markedCount?: number }>('POST', `/conversations/${encodeURIComponent(conversationId)}/reads`, {
+    query: { sendReceipt: 'false' },
+    body: {},
+  });
+  return { conversation_id: conversationId, marked: r?.markedCount ?? 0 };
 }
 
 // -------------------------------------------------------------- comments
@@ -1003,62 +1084,6 @@ export async function overview(db: D1Database, tz: string, projectId: string): P
 }
 
 // ------------------------------------------------------------ the page
-
-interface ExtPost {
-  platformPostId?: string;
-  platformPostUrl?: string | null;
-  content?: string | null;
-  publishedAt?: string | null;
-  mediaType?: string | null;
-  mediaProductType?: string | null;
-  thumbnailUrl?: string | null;
-  mediaItems?: { type: string; url?: string | null; thumbnail?: string | null }[];
-}
-
-/**
- * Everything a page has published (also outside Projeban), newest first,
- * like its Instagram profile: posts, reels and carousels with their media.
- */
-export async function pagePosts(
-  db: D1Database,
-  o: { projectId?: string | null; accountId?: string | null; cursor?: string },
-): Promise<Json> {
-  const z = await Zernio.load(db);
-  const ids = await projectAccounts(db, o.projectId ?? null, o.accountId);
-  const n = await names(db);
-  const out: Json[] = [];
-  let next: string | null = null;
-  for (const accountId of ids) {
-    const r = await z.req<{ data: ExtPost[]; pagination?: { nextCursor?: string; hasMore?: boolean } }>(
-      'GET',
-      `/accounts/${encodeURIComponent(accountId)}/external-posts`,
-      { query: { limit: 24, cursor: ids.length === 1 ? o.cursor : undefined } },
-    );
-    for (const p of r.data) {
-      const media = (p.mediaItems ?? []).map((m) => ({ type: m.type === 'video' ? 'video' : 'image', url: m.url ?? null, thumbnail: m.thumbnail ?? null }));
-      const kind =
-        p.mediaProductType === 'REELS' || (p.mediaType === 'video' && media.length <= 1)
-          ? 'reel'
-          : media.length > 1 || p.mediaType === 'carousel'
-            ? 'carousel'
-            : 'post';
-      out.push({
-        post_id: p.platformPostId ?? null,
-        account_id: accountId,
-        page: n.get(accountId) ?? null,
-        kind,
-        caption: p.content ?? '',
-        at: p.publishedAt ?? null,
-        url: p.platformPostUrl ?? null,
-        thumbnail: p.thumbnailUrl ?? media[0]?.thumbnail ?? media[0]?.url ?? null,
-        media,
-      });
-    }
-    if (ids.length === 1 && r.pagination?.hasMore) next = r.pagination.nextCursor ?? null;
-  }
-  out.sort((a, b) => String(b.at ?? '').localeCompare(String(a.at ?? '')));
-  return { posts: out, next_cursor: next };
-}
 
 /**
  * Conversations with unread messages on all linked pages (for the phone's
