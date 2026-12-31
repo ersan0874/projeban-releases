@@ -12,7 +12,7 @@
   <img alt="By Toraj Mohseni" src="https://img.shields.io/badge/by-Toraj%20Mohseni-blue">
 </p>
 
-![ProjeBan dashboard](docs/screenshots/1-dashboard.png)
+![Dashboard: projects with progress, current phase and stuck tasks](assets/dashboard.jpg)
 
 ProjeBan is a Persian project manager for Android that runs entirely on your own phone: no account, no server, no internet needed. You break a project into phases, tasks and subtasks, progress is calculated for you, and deadlines stay in front of you with Jalali (Persian calendar) dates and reminders. If you work with Claude, the in-app assistant and the MCP server connect Claude Code, Claude Desktop and Cursor to your projects so they can move work forward — always with your approval.
 
@@ -94,6 +94,20 @@ ProjeBan offers two ways to connect AI tools:
 Either way, access requires your token; without it, nobody reaches your data.
 
 ## Gallery
+
+> Web version screenshots with demo data:
+
+![A project page: phases and tasks with checkmarks and dates](assets/main.jpg)
+
+*A project page: phases and tasks with checkmarks and dates*
+
+![Weekly report: this week's calendar with done and planned work](assets/stats.jpg)
+
+*Weekly report: this week's calendar with done and planned work*
+
+![Dashboard on mobile](assets/mobile.jpg)
+
+*Dashboard on mobile*
 
 ![Project screen](docs/screenshots/2-project.png)
 *Project screen — phases, tasks and progress percentage at a glance*
