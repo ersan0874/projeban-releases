@@ -20,6 +20,15 @@ ProjeBan is a Persian project manager for Android that runs entirely on your own
 
 Built by [Toraj Mohseni](https://torajmohseni.ir). This repository is where app releases are published; the source code is private and is not published here.
 
+## ProjeBan is completely free
+
+ProjeBan's server, Android app and iOS app are all completely free, and their releases are published right here in [Releases](https://github.com/ersan0874/projeban-releases/releases). Download and use them — no subscription, no payment.
+
+The other two apps in the "Ban" family are enterprise products, delivered privately for each company under a separate contract:
+
+- **[Instaban](https://github.com/ersan0874/instaban-showcase)** — company Instagram management: scheduling, DMs, comments and stats
+- **[Moshtariban](https://github.com/ersan0874/moshtariban-showcase)** — company customer management (CRM): files, follow-ups and sales reports
+
 ## Table of contents
 
 - [Features](#features)
